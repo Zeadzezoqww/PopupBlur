@@ -111,10 +111,22 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static final class BlurState {
         Drawable blurDrawable;
+        /** ViewRootImpl the drawable was created from; used to detect staleness after
+         *  the volume window is removed and re-added (new ViewRootImpl per window add). */
+        Object vri;
         boolean autoPillRadius;
         int lastW;
         int lastH;
         int tint;
+        /** backgroundTintList captured from the view before its background was replaced. */
+        ColorStateList capturedTintList;
+        /** Set after the first failed corner-radius update so the failure logs only once. */
+        boolean cornerUpdateFailed;
+        /** True while the drawable is torn down (radius 0, transparent): the view is
+         *  hidden/collapsed/detached; the state is kept as the revive config. */
+        boolean suppressed;
+        /** Set after the first failed teardown/revive so the failure logs only once. */
+        boolean teardownFailed;
         float tl, tr, bl, br;
     }
 
@@ -301,18 +313,19 @@ public class Hook implements IXposedHookLoadPackage {
                        View.OnAttachStateChangeListener {
         private final View root;
         private boolean pending;
+        private boolean detached;
         final Runnable scanTask = new Runnable() {
             @Override
             public void run() {
                 pending = false;
-                if (!root.isAttachedToWindow()) return;
+                if (detached || !root.isAttachedToWindow()) return;
                 scanAndBlurVolume(root);
             }
         };
         final Runnable followUpTask = new Runnable() {
             @Override
             public void run() {
-                if (!root.isAttachedToWindow()) return;
+                if (detached || !root.isAttachedToWindow()) return;
                 scanAndBlurVolume(root);
             }
         };
@@ -322,6 +335,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
 
         void triggerBurst() {
+            if (detached) return;
             scheduleScan(0L);
             root.removeCallbacks(followUpTask);
             root.postDelayed(followUpTask, 150L);
@@ -346,6 +360,7 @@ public class Hook implements IXposedHookLoadPackage {
 
         @Override
         public void onWindowFocusChanged(boolean hasFocus) {
+            if (detached) return;
             // VolumeDialog switches from NOT_FOCUSABLE -> focusable when expanded in-place.
             triggerBurst();
         }
@@ -355,6 +370,7 @@ public class Hook implements IXposedHookLoadPackage {
 
         @Override
         public void onViewDetachedFromWindow(View v) {
+            detached = true; // a re-attached root gets a fresh watcher; ignore late callbacks
             root.removeCallbacks(scanTask);
             root.removeCallbacks(followUpTask);
             root.removeOnAttachStateChangeListener(this);
@@ -363,6 +379,10 @@ public class Hook implements IXposedHookLoadPackage {
                 vto.removeOnGlobalLayoutListener(this);
                 vto.removeOnWindowFocusChangeListener(this);
             }
+            // Window removed: neutralize every tracked blur drawable under this root
+            // so no orphaned blur rectangle lingers, and drop state entries that no
+            // longer match their view's actual background (stale bookkeeping).
+            suppressDetachedBlur(root, 0);
             sWatchers.remove(root);
         }
     }
@@ -427,7 +447,13 @@ public class Hook implements IXposedHookLoadPackage {
             int[] matchedCount,
             boolean[] sawCompose) {
         // Do NOT skip low alpha views — expanded panels often animate alpha 0 -> 1.
-        if (v == null || v.getVisibility() != View.VISIBLE) {
+        if (v == null) {
+            return;
+        }
+        if (v.getVisibility() != View.VISIBLE) {
+            // Hidden subtree (collapse / GONE / INVISIBLE): tear down any tracked blur
+            // drawables inside so no orphaned blur rectangle stays behind.
+            suppressHiddenBlur(v, logBuf, depth);
             return;
         }
         if (protectedViews.contains(v)) {
@@ -461,6 +487,31 @@ public class Hook implements IXposedHookLoadPackage {
         Drawable currentBg = v.getBackground();
         if (isBlurDrawable(currentBg)) {
             BlurState state = sBlurStates.get(v);
+            boolean stale = (state == null) || (state.blurDrawable != currentBg);
+            if (!stale) {
+                try {
+                    Object vriNow = XposedHelpers.callMethod(v, "getViewRootImpl");
+                    // Drawable was created for a different ViewRootImpl: the volume
+                    // window was removed and re-added since (each window add gets a
+                    // new ViewRootImpl), so this blur region no longer tracks the
+                    // live window.
+                    if (vriNow != null && state.vri != null && state.vri != vriNow) {
+                        stale = true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            boolean revived = false;
+            if (stale) {
+                // Replace the stale drawable with a fresh one bound to the current
+                // window, reusing the recorded tint and corner radii.
+                revived = reapplyVolumeBlur(v, state, w, h);
+                state = sBlurStates.get(v);
+            } else if (state.suppressed) {
+                // The view is visible again after a hide/collapse cycle: revive the
+                // same drawable in place instead of creating a duplicate.
+                reviveBlurDrawable(v, state, w, h);
+                revived = !state.suppressed;
+            }
             if (state != null && (state.lastW != w || state.lastH != h)) {
                 updateBlurCorners(v, state, w, h);
             }
@@ -468,7 +519,9 @@ public class Hook implements IXposedHookLoadPackage {
                 protectOverlaySiblings(v, protectedViews);
             }
             matchedCount[0]++;
-            appendLine(logBuf, depth, cls, id, v, "BLUR-OK", null, 0);
+            String tag = revived ? (stale ? "BLUR-REAPPLY" : "BLUR-REVIVE")
+                : (stale ? "BLUR-STALE" : "BLUR-OK");
+            appendLine(logBuf, depth, cls, id, v, tag, null, 0);
             if (v instanceof ViewGroup && dpW >= 220f && dpH >= 180f && depth < MAX_DEPTH) {
                 ViewGroup vg = (ViewGroup) v;
                 for (int i = 0; i < vg.getChildCount(); i++) {
@@ -667,6 +720,29 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static boolean applyVolumeBlur(View v, BgInfo bg, int w, int h, boolean pillHint) {
         try {
+            // Never stack a second blur drawable inside a view whose ancestor already
+            // carries one: overlapping BackgroundBlurDrawables double-tint the same
+            // region and look shifted while both animate during expand/collapse.
+            if (hasBlurredAncestor(v)) {
+                return false;
+            }
+
+            // Capture any backgroundTintList BEFORE the background is replaced: it is a
+            // color source for the tint decision, and it is cleared again right before
+            // setBackground so View cannot re-apply the stale tint onto the blur layer.
+            ColorStateList capturedTintList = null;
+            try {
+                capturedTintList = v.getBackgroundTintList();
+            } catch (Throwable ignored) {}
+            if (capturedTintList != null && !bg.hasSolidColor) {
+                int tintColor = capturedTintList.getDefaultColor();
+                if (Color.alpha(tintColor) > 0) {
+                    bg.color = tintColor;
+                    bg.hasSolidColor = true;
+                    bg.drawableName = "BackgroundTintList";
+                }
+            }
+
             Object vri = XposedHelpers.callMethod(v, "getViewRootImpl");
             if (vri == null) return false;
             Drawable blur = (Drawable) XposedHelpers.callMethod(vri, "createBackgroundBlurDrawable");
@@ -678,9 +754,11 @@ public class Hook implements IXposedHookLoadPackage {
 
             BlurState state = new BlurState();
             state.blurDrawable = blur;
+            state.vri = vri;
             state.tint = tint;
             state.lastW = w;
             state.lastH = h;
+            state.capturedTintList = capturedTintList;
 
             if (bg.radii != null) {
                 state.autoPillRadius = false;
@@ -709,12 +787,205 @@ public class Hook implements IXposedHookLoadPackage {
             // so it doesn't paint an opaque layer on top of our blur drawable.
             clearCardViewColorIfApplicable(v);
 
+            // Clear the captured tint list right before installing the blur drawable:
+            // setBackground re-applies a view's backgroundTintList to whatever drawable
+            // is being set, which would tint and visually misalign the blur layer.
+            if (capturedTintList != null) {
+                try {
+                    v.setBackgroundTintList(null);
+                } catch (Throwable t) {
+                    XposedBridge.log("PopupBlur: clearBackgroundTintList failed on "
+                        + v.getClass().getName() + ": " + t.getMessage());
+                }
+            }
+
             sBlurStates.put(v, state);
             v.setBackground(blur);
             return true;
         } catch (Throwable t) {
             XposedBridge.log("PopupBlur: applyVolumeBlur failed on " + v.getClass().getName() + ": " + t.getMessage());
             return false;
+        }
+    }
+
+    /**
+     * Replaces a stale BackgroundBlurDrawable on v (created for a previous ViewRootImpl,
+     * or no longer matching our records) with a fresh drawable from the current window,
+     * reusing the recorded tint and corner radii.
+     */
+    private static boolean reapplyVolumeBlur(View v, BlurState old, int w, int h) {
+        try {
+            Object vri = XposedHelpers.callMethod(v, "getViewRootImpl");
+            if (vri == null) return false;
+            Drawable blur = (Drawable) XposedHelpers.callMethod(vri, "createBackgroundBlurDrawable");
+            if (blur == null) return false;
+
+            BlurState state = new BlurState();
+            state.blurDrawable = blur;
+            state.vri = vri;
+            state.tint = (old != null) ? old.tint : TINT_DARK;
+            state.lastW = w;
+            state.lastH = h;
+            state.capturedTintList = (old != null) ? old.capturedTintList : null;
+            if (old != null) {
+                state.autoPillRadius = old.autoPillRadius;
+                state.tl = old.tl;
+                state.tr = old.tr;
+                state.bl = old.bl;
+                state.br = old.br;
+            } else {
+                state.autoPillRadius = false;
+                float r = dp(v, DEFAULT_CORNER_DP);
+                state.tl = state.tr = state.bl = state.br = r;
+            }
+
+            XposedHelpers.callMethod(blur, "setBlurRadius", BLUR_RADIUS);
+            XposedHelpers.callMethod(blur, "setColor", state.tint);
+            if (state.autoPillRadius) {
+                float r = Math.min(w, h) / 2f;
+                state.tl = state.tr = state.bl = state.br = r;
+                XposedHelpers.callMethod(blur, "setCornerRadius", r);
+            } else {
+                setBlurCornerRadii(blur, state.tl, state.tr, state.bl, state.br);
+            }
+
+            // The system may have re-set a tint list since the first apply; clear it
+            // again so setBackground cannot tint the fresh blur drawable.
+            try {
+                if (v.getBackgroundTintList() != null) {
+                    v.setBackgroundTintList(null);
+                }
+            } catch (Throwable ignored) {}
+
+            sBlurStates.put(v, state);
+            v.setBackground(blur);
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log("PopupBlur: reapplyVolumeBlur failed on "
+                + v.getClass().getName() + ": " + t.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * True if any ancestor of v already carries a BackgroundBlurDrawable background.
+     * Prevents stacking overlapping blur drawables, which double-tint the same region
+     * and can leave a stale/shifted-looking blur during expand/collapse animations.
+     */
+    private static boolean hasBlurredAncestor(View v) {
+        Object p = v.getParent();
+        int steps = 0;
+        while (p instanceof View && steps < MAX_DEPTH) {
+            if (isBlurDrawable(((View) p).getBackground())) {
+                return true;
+            }
+            p = ((View) p).getParent();
+            steps++;
+        }
+        return false;
+    }
+
+    /**
+     * Neutralizes a tracked blur drawable (blur radius 0, transparent color patch) so it
+     * cannot leave an orphaned blur rectangle behind when its view hides, collapses or
+     * detaches. The BlurState is kept but marked suppressed; it is the config used to
+     * revive (or re-apply) the blur when the view becomes visible again.
+     */
+    private static void teardownBlurDrawable(BlurState state) {
+        try {
+            XposedHelpers.callMethod(state.blurDrawable, "setBlurRadius", 0);
+            XposedHelpers.callMethod(state.blurDrawable, "setColor", Color.TRANSPARENT);
+            state.suppressed = true;
+        } catch (Throwable t) {
+            state.suppressed = true;
+            if (!state.teardownFailed) {
+                state.teardownFailed = true;
+                XposedBridge.log("PopupBlur: blur teardown failed: " + t.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Restores a suppressed (zeroed) drawable in place when its view is visible again
+     * (panel re-expanded): no duplicate drawable is created and bounds keep tracking.
+     */
+    private static void reviveBlurDrawable(View v, BlurState state, int w, int h) {
+        try {
+            XposedHelpers.callMethod(state.blurDrawable, "setBlurRadius", BLUR_RADIUS);
+            XposedHelpers.callMethod(state.blurDrawable, "setColor", state.tint);
+            if (state.autoPillRadius) {
+                float r = Math.min(w, h) / 2f;
+                if (Math.abs(r - state.tl) > 1f) {
+                    state.tl = state.tr = state.bl = state.br = r;
+                    XposedHelpers.callMethod(state.blurDrawable, "setCornerRadius", r);
+                }
+            }
+            state.suppressed = false;
+        } catch (Throwable t) {
+            if (!state.teardownFailed) {
+                state.teardownFailed = true;
+                XposedBridge.log("PopupBlur: blur revive failed on "
+                    + v.getClass().getName() + ": " + t.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Walks a hidden (GONE/INVISIBLE) subtree and tears down every tracked blur
+     * drawable inside it, so collapsing the volume panel cannot leave an orphaned
+     * blur rectangle behind. Untracked/foreign blur drawables are left untouched;
+     * state entries that no longer match their view's background are removed.
+     */
+    private static void suppressHiddenBlur(View v, StringBuilder logBuf, int depth) {
+        if (v == null || depth > MAX_DEPTH) return;
+        Drawable bg = v.getBackground();
+        if (isBlurDrawable(bg)) {
+            BlurState state = sBlurStates.get(v);
+            if (state != null) {
+                if (state.blurDrawable == bg) {
+                    if (!state.suppressed) {
+                        teardownBlurDrawable(state);
+                        appendLine(logBuf, depth, v.getClass().getName(), getEntryName(v), v,
+                            "BLUR-HIDE", null, 0);
+                    }
+                } else {
+                    sBlurStates.remove(v);
+                }
+            }
+        }
+        if (v instanceof ViewGroup && depth < MAX_DEPTH) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                suppressHiddenBlur(vg.getChildAt(i), logBuf, depth + 1);
+            }
+        }
+    }
+
+    /**
+     * Same teardown for a whole detached window tree: zero every tracked blur drawable
+     * under the root and drop stale state entries, so nothing outlives the removed
+     * volume window's surface.
+     */
+    private static void suppressDetachedBlur(View v, int depth) {
+        if (v == null || depth > MAX_DEPTH) return;
+        Drawable bg = v.getBackground();
+        if (isBlurDrawable(bg)) {
+            BlurState state = sBlurStates.get(v);
+            if (state != null) {
+                if (state.blurDrawable == bg) {
+                    if (!state.suppressed) {
+                        teardownBlurDrawable(state);
+                    }
+                } else {
+                    sBlurStates.remove(v);
+                }
+            }
+        }
+        if (v instanceof ViewGroup && depth < MAX_DEPTH) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                suppressDetachedBlur(vg.getChildAt(i), depth + 1);
+            }
         }
     }
 
@@ -729,17 +1000,26 @@ public class Hook implements IXposedHookLoadPackage {
     }
 
     private static void updateBlurCorners(View v, BlurState state, int w, int h) {
+        state.lastW = w;
+        state.lastH = h;
+        if (!state.autoPillRadius) {
+            return;
+        }
         try {
-            state.lastW = w;
-            state.lastH = h;
-            if (state.autoPillRadius) {
-                float r = Math.min(w, h) / 2f;
-                if (Math.abs(r - state.tl) > 1f) {
-                    state.tl = state.tr = state.bl = state.br = r;
-                    XposedHelpers.callMethod(state.blurDrawable, "setCornerRadius", r);
-                }
+            float r = Math.min(w, h) / 2f;
+            if (Math.abs(r - state.tl) > 1f) {
+                state.tl = state.tr = state.bl = state.br = r;
+                XposedHelpers.callMethod(state.blurDrawable, "setCornerRadius", r);
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            // Log once per state instead of silently swallowing: a failing corner
+            // update is what makes the pill blur look clipped/shifted after a resize.
+            if (!state.cornerUpdateFailed) {
+                state.cornerUpdateFailed = true;
+                XposedBridge.log("PopupBlur: updateBlurCorners failed on "
+                    + v.getClass().getName() + " (" + w + "x" + h + "): " + t.getMessage());
+            }
+        }
     }
 
     private static void setBlurCornerRadii(Drawable blur, float tl, float tr, float bl, float br) {
