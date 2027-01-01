@@ -193,7 +193,7 @@ public class Hook implements IXposedHookLoadPackage {
     }
 
     private void hookSystemUi() {
-        XposedBridge.log("PopupBlur: loaded in systemui (v1.4)");
+        XposedBridge.log("PopupBlur: loaded in systemui (v1.5)");
         XposedHelpers.findAndHookMethod(
             View.class,
             "onAttachedToWindow",
@@ -448,6 +448,13 @@ public class Hook implements IXposedHookLoadPackage {
         if (cls.contains("AndroidComposeView") || cls.contains("ComposeView")) {
             sawCompose[0] = true;
             appendLine(logBuf, depth, cls, id, v, "COMPOSE", null, 0);
+            // In VolumeDialog (Android 17), the expanded panel body consists of
+            // ComposeViews ([952x105] header + [952x956] sliders) inside a rounded card ViewGroup.
+            if (w >= 600 && h >= 400 && w < screenW * 0.96f && h < screenH * 0.85f) {
+                if (tryBlurExpandedComposeCard(v, screenW, screenH, logBuf)) {
+                    matchedCount[0]++;
+                }
+            }
             return;
         }
 
@@ -462,8 +469,6 @@ public class Hook implements IXposedHookLoadPackage {
             }
             matchedCount[0]++;
             appendLine(logBuf, depth, cls, id, v, "BLUR-OK", null, 0);
-            // If a blurred outer container grew large (e.g. expanded panel wrapper),
-            // still inspect children ONLY for large opaque card panels drawn on top of it.
             if (v instanceof ViewGroup && dpW >= 220f && dpH >= 180f && depth < MAX_DEPTH) {
                 ViewGroup vg = (ViewGroup) v;
                 for (int i = 0; i < vg.getChildCount(); i++) {
@@ -487,18 +492,21 @@ public class Hook implements IXposedHookLoadPackage {
         String action = null;
         if (!isFullScreen && bg.hasSolidColor && Color.alpha(bg.color) >= 120) {
             if (insideBlurredCard) {
-                // Inside an already-blurred container, ONLY replace a huge opaque panel card
-                // (never touch sliders, tracks, active fills, or small buttons).
                 if (isExpandedCard && dpW >= 220f && dpH >= 180f
                         && (v instanceof ViewGroup || isPlainBackgroundView(v))) {
                     action = "MATCH-INNER-CARD";
                 }
             } else if (isKnownId) {
                 action = "MATCH-ID";
+            } else if (isExpandedCard) {
+                // Never skip a large panel card just because its id contains words like "slider".
+                if (v instanceof ViewGroup || isPlainBackgroundView(v)) {
+                    action = "MATCH-CARD";
+                }
             } else if (!shouldSkipByTypeOrId(v, idLow)) {
-                if (isExpandedCard || isVerticalPill) {
+                if (isVerticalPill) {
                     if (v instanceof ViewGroup || isPlainBackgroundView(v)) {
-                        action = isVerticalPill ? "MATCH-PILL" : "MATCH-CARD";
+                        action = "MATCH-PILL";
                     }
                 } else if (isFloatingPillButton) {
                     if (v instanceof ViewGroup || v instanceof ImageButton || isPlainBackgroundView(v)) {
@@ -527,8 +535,10 @@ public class Hook implements IXposedHookLoadPackage {
             }
         }
 
-        if (!insideBlurredCard && depth <= 10 && (bg.hasSolidColor || isKnownId || depth <= 3)) {
-            appendLine(logBuf, depth, cls, id, v, "-", bg, bg.hasSolidColor ? Color.alpha(bg.color) : 0);
+        // Always log large candidate views so any missed card is immediately visible in logs.
+        if (isExpandedCard || (!insideBlurredCard && depth <= 10 && (bg.hasSolidColor || isKnownId || depth <= 3))) {
+            appendLine(logBuf, depth, cls, id, v, isExpandedCard ? "LARGE-SKIP" : "-",
+                bg, bg.hasSolidColor ? Color.alpha(bg.color) : 0);
         }
 
         if (v instanceof ViewGroup && depth < MAX_DEPTH) {
@@ -537,6 +547,80 @@ public class Hook implements IXposedHookLoadPackage {
                 traverseAndApply(vg.getChildAt(i), depth + 1, screenW, screenH,
                     insideBlurredCard, protectedViews, logBuf, matchedCount, sawCompose);
             }
+        }
+    }
+
+    private static boolean tryBlurExpandedComposeCard(
+            View composeView, int screenW, int screenH, StringBuilder logBuf) {
+        try {
+            Object p = composeView.getParent();
+            int steps = 0;
+            View bestCard = null;
+            while (p instanceof ViewGroup && steps < 4) {
+                ViewGroup vg = (ViewGroup) p;
+                String pid = getEntryName(vg);
+                int vw = vg.getWidth();
+                int vh = vg.getHeight();
+                boolean fullScreen = (vw >= screenW * 0.96f && vh >= screenH * 0.90f);
+                if ("volume_dialog".equals(pid) || "content".equals(pid) || fullScreen) {
+                    break;
+                }
+                // Record detailed info about every ancestor card candidate of the ComposeView.
+                BgInfo pbg = inspectBackground(vg, vg.getBackground());
+                appendLine(logBuf, 99, vg.getClass().getName(), pid, vg,
+                    "ANCESTOR-" + steps + (vg.getBackgroundTintList() != null ? "-TINT" : ""),
+                    pbg, pbg.hasSolidColor ? Color.alpha(pbg.color) : 0);
+                if (vw >= 800 && vh >= 800 && vw < screenW * 0.96f && vh < screenH * 0.85f) {
+                    bestCard = vg;
+                    if (isBlurDrawable(vg.getBackground())) {
+                        return false;
+                    }
+                    // Prefer the closest ancestor that actually has a non-null background.
+                    if (vg.getBackground() != null || vg.getClass().getName().contains("CardView")) {
+                        break;
+                    }
+                }
+                p = vg.getParent();
+                steps++;
+            }
+            if (bestCard == null) return false;
+            if (isBlurDrawable(bestCard.getBackground())) return false;
+
+            // Check if a direct leaf child serves as the full-card background view first.
+            View target = bestCard;
+            if (bestCard instanceof ViewGroup) {
+                ViewGroup cvg = (ViewGroup) bestCard;
+                int bw = bestCard.getWidth();
+                int bh = bestCard.getHeight();
+                for (int i = 0; i < cvg.getChildCount(); i++) {
+                    View c = cvg.getChildAt(i);
+                    if (!(c instanceof ViewGroup)
+                            && !c.getClass().getName().contains("ComposeView")
+                            && isPlainBackgroundView(c)
+                            && c.getBackground() != null
+                            && Math.abs(c.getWidth() - bw) <= 48
+                            && Math.abs(c.getHeight() - bh) <= 48) {
+                        target = c;
+                        break;
+                    }
+                }
+            }
+            if (isBlurDrawable(target.getBackground())) return false;
+
+            BgInfo bg = inspectBackground(target, target.getBackground());
+            if (!bg.hasSolidColor) {
+                bg.color = 0xFF0C0F0A;
+                bg.hasSolidColor = true;
+            }
+            boolean ok = applyVolumeBlur(target, bg, target.getWidth(), target.getHeight(), false);
+            if (ok) {
+                appendLine(logBuf, 99, target.getClass().getName(), getEntryName(target),
+                    target, "MATCH-COMPOSE-CARD", bg, Color.alpha(bg.color));
+            }
+            return ok;
+        } catch (Throwable t) {
+            XposedBridge.log("PopupBlur: tryBlurExpandedComposeCard error: " + t.getMessage());
+            return false;
         }
     }
 
@@ -681,6 +765,19 @@ public class Hook implements IXposedHookLoadPackage {
             }
             info.drawableName = d.getClass().getSimpleName();
             unwrapDrawable(d, info, 0);
+        }
+        // Fallback for View.getBackgroundTintList() (common for white shape + dark tint cards).
+        if (!info.hasSolidColor) {
+            try {
+                ColorStateList bgTint = v.getBackgroundTintList();
+                if (bgTint != null) {
+                    int c = bgTint.getDefaultColor();
+                    if (Color.alpha(c) > 0) {
+                        info.color = c;
+                        info.hasSolidColor = true;
+                    }
+                }
+            } catch (Throwable ignored) {}
         }
         // Fallback for CardView / MaterialCardView that store color separately from getBackground().
         if (!info.hasSolidColor && v.getClass().getName().contains("CardView")) {
@@ -860,6 +957,18 @@ public class Hook implements IXposedHookLoadPackage {
                         if (Color.alpha(c) > 0) {
                             info.color = c;
                             info.hasSolidColor = true;
+                        }
+                    }
+                    if (!info.hasSolidColor) {
+                        Field tField = gs.getClass().getDeclaredField("mTint");
+                        tField.setAccessible(true);
+                        Object tc = tField.get(gs);
+                        if (tc instanceof ColorStateList) {
+                            int c = ((ColorStateList) tc).getDefaultColor();
+                            if (Color.alpha(c) > 0) {
+                                info.color = c;
+                                info.hasSolidColor = true;
+                            }
                         }
                     }
                 }
