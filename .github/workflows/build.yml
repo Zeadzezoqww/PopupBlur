@@ -13,13 +13,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            "platforms;android-34"
-            "build-tools;35.0.0"
-      - name: Link SDK to expected path
-        run: sudo ln -sfn "$ANDROID_SDK_ROOT" /opt/android-sdk
+      - name: Install Android SDK packages
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;35.0.0"
+          sudo ln -sfn "$SDK_ROOT" /opt/android-sdk
       - name: Build
         run: chmod +x ./build.sh && ./build.sh
       - uses: actions/upload-artifact@v4
