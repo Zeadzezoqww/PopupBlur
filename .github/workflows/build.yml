@@ -1,0 +1,28 @@
+name: Build PopupBlur APK
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platforms;android-34
+            build-tools;35.0.0
+      - name: Link SDK to expected path
+        run: sudo ln -sfn "$ANDROID_SDK_ROOT" /opt/android-sdk
+      - name: Build
+        run: chmod +x ./build.sh && ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PopupBlur-v6-apk
+          path: PopupBlur-v6.apk
