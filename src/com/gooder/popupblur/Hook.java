@@ -4,13 +4,20 @@ import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.ColorStateListDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.DrawableWrapper;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.PaintDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.ShapeDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.graphics.drawable.shapes.OvalShape;
+import android.graphics.drawable.shapes.RoundRectShape;
+import android.graphics.drawable.shapes.Shape;
+import android.os.Build;
 import android.util.DisplayMetrics;
 import android.view.View;
 import android.view.ViewGroup;
@@ -47,6 +54,7 @@ public class Hook implements IXposedHookLoadPackage {
     private static final float DEFAULT_CORNER_DP = 28f;
     private static final int TINT_DARK = 0x66202020;
     private static final int TINT_LIGHT = 0x66F0F0F0;
+    private static final int MAX_DEPTH = 20;
 
     private static final Map<View, VolumeWatcher> sWatchers = new WeakHashMap<>();
     private static final Map<View, BlurState> sBlurStates = new WeakHashMap<>();
@@ -185,7 +193,7 @@ public class Hook implements IXposedHookLoadPackage {
     }
 
     private void hookSystemUi() {
-        XposedBridge.log("PopupBlur: loaded in systemui");
+        XposedBridge.log("PopupBlur: loaded in systemui (v1.4)");
         XposedHelpers.findAndHookMethod(
             View.class,
             "onAttachedToWindow",
@@ -212,7 +220,6 @@ public class Hook implements IXposedHookLoadPackage {
         if (obviousVolume) {
             attachVolumeWatcher(root, true);
         } else if (cls.endsWith("DecorView")) {
-            // Defer lightweight inspection in case title is set late or differs on custom ROMs.
             final int[] attempts = new int[]{0};
             final Runnable probe = new Runnable() {
                 @Override
@@ -281,16 +288,17 @@ public class Hook implements IXposedHookLoadPackage {
         ViewTreeObserver vto = root.getViewTreeObserver();
         if (vto != null && vto.isAlive()) {
             vto.addOnGlobalLayoutListener(watcher);
+            vto.addOnWindowFocusChangeListener(watcher);
         }
         if (scanNow) {
-            watcher.scheduleScan(0L);
-            root.postDelayed(watcher.scanTask, 150L);
-            root.postDelayed(watcher.scanTask, 450L);
+            watcher.triggerBurst();
         }
     }
 
     private static final class VolumeWatcher
-            implements ViewTreeObserver.OnGlobalLayoutListener, View.OnAttachStateChangeListener {
+            implements ViewTreeObserver.OnGlobalLayoutListener,
+                       ViewTreeObserver.OnWindowFocusChangeListener,
+                       View.OnAttachStateChangeListener {
         private final View root;
         private boolean pending;
         final Runnable scanTask = new Runnable() {
@@ -301,9 +309,24 @@ public class Hook implements IXposedHookLoadPackage {
                 scanAndBlurVolume(root);
             }
         };
+        final Runnable followUpTask = new Runnable() {
+            @Override
+            public void run() {
+                if (!root.isAttachedToWindow()) return;
+                scanAndBlurVolume(root);
+            }
+        };
 
         VolumeWatcher(View root) {
             this.root = root;
+        }
+
+        void triggerBurst() {
+            scheduleScan(0L);
+            root.removeCallbacks(followUpTask);
+            root.postDelayed(followUpTask, 150L);
+            root.postDelayed(followUpTask, 400L);
+            root.postDelayed(followUpTask, 750L);
         }
 
         void scheduleScan(long delayMs) {
@@ -318,7 +341,13 @@ public class Hook implements IXposedHookLoadPackage {
 
         @Override
         public void onGlobalLayout() {
-            scheduleScan(60L);
+            scheduleScan(50L);
+        }
+
+        @Override
+        public void onWindowFocusChanged(boolean hasFocus) {
+            // VolumeDialog switches from NOT_FOCUSABLE -> focusable when expanded in-place.
+            triggerBurst();
         }
 
         @Override
@@ -327,10 +356,12 @@ public class Hook implements IXposedHookLoadPackage {
         @Override
         public void onViewDetachedFromWindow(View v) {
             root.removeCallbacks(scanTask);
+            root.removeCallbacks(followUpTask);
             root.removeOnAttachStateChangeListener(this);
             ViewTreeObserver vto = root.getViewTreeObserver();
             if (vto != null && vto.isAlive()) {
                 vto.removeOnGlobalLayoutListener(this);
+                vto.removeOnWindowFocusChangeListener(this);
             }
             sWatchers.remove(root);
         }
@@ -361,14 +392,13 @@ public class Hook implements IXposedHookLoadPackage {
             int screenH = dm.heightPixels;
             String title = getWindowTitle(root);
 
-            Set<View> protectedParents = new HashSet<>();
+            Set<View> protectedViews = new HashSet<>();
             StringBuilder logBuf = new StringBuilder();
             int[] matchedCount = new int[]{0};
             boolean[] sawCompose = new boolean[]{false};
 
-            traverseAndApply(root, 0, screenW, screenH, protectedParents, logBuf, matchedCount, sawCompose);
+            traverseAndApply(root, 0, screenW, screenH, false, protectedViews, logBuf, matchedCount, sawCompose);
 
-            // Log each distinct window layout signature once to keep LSPosed logs clean & useful.
             String sig = title + "|" + root.getWidth() + "x" + root.getHeight()
                 + "|c=" + matchedCount[0] + "|cmp=" + sawCompose[0] + "|len=" + logBuf.length();
             if (sLoggedSignatures.add(sig)) {
@@ -391,14 +421,16 @@ public class Hook implements IXposedHookLoadPackage {
             int depth,
             int screenW,
             int screenH,
-            Set<View> protectedParents,
+            boolean insideBlurredCard,
+            Set<View> protectedViews,
             StringBuilder logBuf,
             int[] matchedCount,
             boolean[] sawCompose) {
-        if (v == null || v.getVisibility() != View.VISIBLE || v.getAlpha() <= 0.01f) {
+        // Do NOT skip low alpha views — expanded panels often animate alpha 0 -> 1.
+        if (v == null || v.getVisibility() != View.VISIBLE) {
             return;
         }
-        if (protectedParents.contains(v)) {
+        if (protectedViews.contains(v)) {
             return;
         }
         int w = v.getWidth();
@@ -410,6 +442,8 @@ public class Hook implements IXposedHookLoadPackage {
         String cls = v.getClass().getName();
         String id = getEntryName(v);
         String idLow = id.toLowerCase(Locale.ROOT);
+        float dpW = pxToDp(v, w);
+        float dpH = pxToDp(v, h);
 
         if (cls.contains("AndroidComposeView") || cls.contains("ComposeView")) {
             sawCompose[0] = true;
@@ -417,44 +451,56 @@ public class Hook implements IXposedHookLoadPackage {
             return;
         }
 
-        // If we already applied blur to this view, refresh corners/size if needed and skip children.
         Drawable currentBg = v.getBackground();
         if (isBlurDrawable(currentBg)) {
             BlurState state = sBlurStates.get(v);
             if (state != null && (state.lastW != w || state.lastH != h)) {
                 updateBlurCorners(v, state, w, h);
             }
-            if (!(v instanceof ViewGroup) && (pxToDp(v, w) >= 180f || pxToDp(v, h) >= 120f)) {
-                protectSiblings(v, protectedParents);
+            if (!(v instanceof ViewGroup) && (dpW >= 180f || dpH >= 120f)) {
+                protectOverlaySiblings(v, protectedViews);
             }
             matchedCount[0]++;
             appendLine(logBuf, depth, cls, id, v, "BLUR-OK", null, 0);
+            // If a blurred outer container grew large (e.g. expanded panel wrapper),
+            // still inspect children ONLY for large opaque card panels drawn on top of it.
+            if (v instanceof ViewGroup && dpW >= 220f && dpH >= 180f && depth < MAX_DEPTH) {
+                ViewGroup vg = (ViewGroup) v;
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    traverseAndApply(vg.getChildAt(i), depth + 1, screenW, screenH,
+                        true, protectedViews, logBuf, matchedCount, sawCompose);
+                }
+            }
             return;
         }
 
         BgInfo bg = inspectBackground(v, currentBg);
         boolean isKnownId = KNOWN_CARD_IDS.contains(idLow)
-            || ("main".equals(idLow) && depth <= 4);
+            || ("main".equals(idLow) && depth <= 5);
         boolean isFullScreen = (w >= screenW * 0.96f && h >= screenH * 0.90f);
+        boolean isExpandedCard = (dpW >= 180f && dpH >= 120f);
+        boolean isVerticalPill = (dpW >= 36f && dpW <= 120f && dpH >= 120f && h > w * 1.6f);
+        boolean isFloatingPillButton = (depth >= 1
+            && dpW >= 36f && dpW <= 140f
+            && dpH >= 36f && dpH <= 76f);
 
         String action = null;
         if (!isFullScreen && bg.hasSolidColor && Color.alpha(bg.color) >= 120) {
-            if (isKnownId) {
+            if (insideBlurredCard) {
+                // Inside an already-blurred container, ONLY replace a huge opaque panel card
+                // (never touch sliders, tracks, active fills, or small buttons).
+                if (isExpandedCard && dpW >= 220f && dpH >= 180f
+                        && (v instanceof ViewGroup || isPlainBackgroundView(v))) {
+                    action = "MATCH-INNER-CARD";
+                }
+            } else if (isKnownId) {
                 action = "MATCH-ID";
             } else if (!shouldSkipByTypeOrId(v, idLow)) {
-                float dpW = pxToDp(v, w);
-                float dpH = pxToDp(v, h);
-                boolean isExpandedCard = (dpW >= 180f && dpH >= 120f);
-                boolean isVerticalPill = (dpW >= 36f && dpW <= 120f && dpH >= 120f && h > w * 1.6f);
-                boolean isFloatingPillButton = (depth >= 1
-                    && dpW >= 36f && dpW <= 140f
-                    && dpH >= 36f && dpH <= 76f);
                 if (isExpandedCard || isVerticalPill) {
                     if (v instanceof ViewGroup || isPlainBackgroundView(v)) {
                         action = isVerticalPill ? "MATCH-PILL" : "MATCH-CARD";
                     }
                 } else if (isFloatingPillButton) {
-                    // Only blur standalone small pills/buttons outside an already-blurred main card.
                     if (v instanceof ViewGroup || v instanceof ImageButton || isPlainBackgroundView(v)) {
                         action = "MATCH-BTN";
                     }
@@ -463,39 +509,51 @@ public class Hook implements IXposedHookLoadPackage {
         }
 
         if (action != null) {
-            if (applyVolumeBlur(v, bg, w, h, "MATCH-PILL".equals(action) || "MATCH-BTN".equals(action))) {
+            boolean pillHint = "MATCH-PILL".equals(action) || "MATCH-BTN".equals(action);
+            if (applyVolumeBlur(v, bg, w, h, pillHint)) {
                 matchedCount[0]++;
                 appendLine(logBuf, depth, cls, id, v, action, bg, Color.alpha(bg.color));
-                // If this was a dedicated background leaf View inside a FrameLayout/container,
-                // mark siblings so we don't recurse into slider tracks drawn on top of it.
-                if (!(v instanceof ViewGroup) && (pxToDp(v, w) >= 180f || pxToDp(v, h) >= 120f)) {
-                    protectSiblings(v, protectedParents);
+                if (!(v instanceof ViewGroup) && (dpW >= 180f || dpH >= 120f)) {
+                    protectOverlaySiblings(v, protectedViews);
+                }
+                if (v instanceof ViewGroup && isExpandedCard && dpW >= 220f && dpH >= 180f && depth < MAX_DEPTH) {
+                    ViewGroup vg = (ViewGroup) v;
+                    for (int i = 0; i < vg.getChildCount(); i++) {
+                        traverseAndApply(vg.getChildAt(i), depth + 1, screenW, screenH,
+                            true, protectedViews, logBuf, matchedCount, sawCompose);
+                    }
                 }
                 return;
             }
         }
 
-        if (depth <= 7 && (bg.hasSolidColor || isKnownId || depth <= 2)) {
+        if (!insideBlurredCard && depth <= 10 && (bg.hasSolidColor || isKnownId || depth <= 3)) {
             appendLine(logBuf, depth, cls, id, v, "-", bg, bg.hasSolidColor ? Color.alpha(bg.color) : 0);
         }
 
-        if (v instanceof ViewGroup && depth < 12) {
+        if (v instanceof ViewGroup && depth < MAX_DEPTH) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
                 traverseAndApply(vg.getChildAt(i), depth + 1, screenW, screenH,
-                    protectedParents, logBuf, matchedCount, sawCompose);
+                    insideBlurredCard, protectedViews, logBuf, matchedCount, sawCompose);
             }
         }
     }
 
-    private static void protectSiblings(View v, Set<View> protectedParents) {
-        if (v.getParent() instanceof ViewGroup) {
-            ViewGroup parent = (ViewGroup) v.getParent();
-            for (int i = 0; i < parent.getChildCount(); i++) {
-                View sibling = parent.getChildAt(i);
-                if (sibling != v) {
-                    protectedParents.add(sibling);
-                }
+    private static void protectOverlaySiblings(View bgLeaf, Set<View> protectedViews) {
+        if (!(bgLeaf.getParent() instanceof ViewGroup)) return;
+        ViewGroup parent = (ViewGroup) bgLeaf.getParent();
+        int bw = bgLeaf.getWidth();
+        int bh = bgLeaf.getHeight();
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            View sibling = parent.getChildAt(i);
+            if (sibling == bgLeaf) continue;
+            // Only protect siblings that actually match this background view's box
+            // (never block an expanded panel sibling that is much wider/taller).
+            int dw = Math.abs(sibling.getWidth() - bw);
+            int dh = Math.abs(sibling.getHeight() - bh);
+            if (dw <= Math.max(48, bw / 4) && dh <= Math.max(48, bh / 4)) {
+                protectedViews.add(sibling);
             }
         }
     }
@@ -563,12 +621,26 @@ public class Hook implements IXposedHookLoadPackage {
                 XposedHelpers.callMethod(blur, "setCornerRadius", r);
             }
 
+            // If this is a CardView / MaterialCardView, clear its internal card fill
+            // so it doesn't paint an opaque layer on top of our blur drawable.
+            clearCardViewColorIfApplicable(v);
+
             sBlurStates.put(v, state);
             v.setBackground(blur);
             return true;
         } catch (Throwable t) {
             XposedBridge.log("PopupBlur: applyVolumeBlur failed on " + v.getClass().getName() + ": " + t.getMessage());
             return false;
+        }
+    }
+
+    private static void clearCardViewColorIfApplicable(View v) {
+        String cls = v.getClass().getName();
+        if (cls.contains("CardView")) {
+            try {
+                Method m = v.getClass().getMethod("setCardBackgroundColor", int.class);
+                m.invoke(v, Color.TRANSPARENT);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -601,19 +673,41 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static BgInfo inspectBackground(View v, Drawable d) {
         BgInfo info = new BgInfo();
-        if (d == null) return info;
-        if (isBlurDrawable(d)) {
-            info.isAlreadyBlur = true;
-            info.drawableName = "BackgroundBlurDrawable";
-            return info;
+        if (d != null) {
+            if (isBlurDrawable(d)) {
+                info.isAlreadyBlur = true;
+                info.drawableName = "BackgroundBlurDrawable";
+                return info;
+            }
+            info.drawableName = d.getClass().getSimpleName();
+            unwrapDrawable(d, info, 0);
         }
-        info.drawableName = d.getClass().getSimpleName();
-        unwrapDrawable(d, info, 0);
+        // Fallback for CardView / MaterialCardView that store color separately from getBackground().
+        if (!info.hasSolidColor && v.getClass().getName().contains("CardView")) {
+            try {
+                Method m = v.getClass().getMethod("getCardBackgroundColor");
+                Object csl = m.invoke(v);
+                if (csl instanceof ColorStateList) {
+                    int c = ((ColorStateList) csl).getDefaultColor();
+                    if (Color.alpha(c) > 0) {
+                        info.color = c;
+                        info.hasSolidColor = true;
+                        info.drawableName = v.getClass().getSimpleName();
+                    }
+                }
+                Method rm = v.getClass().getMethod("getRadius");
+                Object r = rm.invoke(v);
+                if (r instanceof Float && (Float) r > 0f) {
+                    info.hasUniformRadius = true;
+                    info.uniformRadius = (Float) r;
+                }
+            } catch (Throwable ignored) {}
+        }
         return info;
     }
 
     private static void unwrapDrawable(Drawable d, BgInfo info, int depth) {
-        if (d == null || depth > 5) return;
+        if (d == null || depth > 6) return;
         if (d instanceof StateListDrawable) {
             unwrapDrawable(d.getCurrent(), info, depth + 1);
             return;
@@ -650,61 +744,199 @@ public class Hook implements IXposedHookLoadPackage {
             info.drawableName = "ColorDrawable";
             return;
         }
-        if (d instanceof GradientDrawable) {
-            GradientDrawable gd = (GradientDrawable) d;
-            info.drawableName = "GradientDrawable";
-            try {
-                if (gd.getShape() == GradientDrawable.OVAL) {
-                    info.isOval = true;
+        if (Build.VERSION.SDK_INT >= 29 && d instanceof ColorStateListDrawable) {
+            ColorStateList csl = ((ColorStateListDrawable) d).getColorStateList();
+            if (csl != null) {
+                int c = csl.getDefaultColor();
+                if (Color.alpha(c) > 0) {
+                    info.color = c;
+                    info.hasSolidColor = true;
+                    info.drawableName = "ColorStateListDrawable";
                 }
-            } catch (Throwable ignored) {}
+            }
+            return;
+        }
+        if (d instanceof PaintDrawable) {
+            PaintDrawable pd = (PaintDrawable) d;
+            int c = pd.getPaint().getColor();
+            if (Color.alpha(c) > 0) {
+                info.color = c;
+                info.hasSolidColor = true;
+                info.drawableName = "PaintDrawable";
+            }
+            readShapeCorners(pd.getShape(), info);
+            return;
+        }
+        if (d instanceof ShapeDrawable) {
+            ShapeDrawable sd = (ShapeDrawable) d;
+            int c = sd.getPaint().getColor();
+            if (Color.alpha(c) > 0) {
+                info.color = c;
+                info.hasSolidColor = true;
+                info.drawableName = "ShapeDrawable";
+            }
+            readShapeCorners(sd.getShape(), info);
+            return;
+        }
+        if (d instanceof GradientDrawable) {
+            inspectGradientDrawable((GradientDrawable) d, info);
+            return;
+        }
+        String cn = d.getClass().getName();
+        if (cn.endsWith("MaterialShapeDrawable")) {
+            inspectMaterialShapeDrawable(d, info);
+            return;
+        }
+        if (cn.endsWith("RoundRectDrawable")) {
+            inspectRoundRectDrawable(d, info);
+        }
+    }
+
+    private static void readShapeCorners(Shape s, BgInfo info) {
+        if (s == null) return;
+        if (s instanceof OvalShape) {
+            info.isOval = true;
+        } else if (s instanceof RoundRectShape) {
             try {
-                ColorStateList csl = gd.getColor();
-                if (csl != null) {
-                    info.color = csl.getDefaultColor();
-                    info.hasSolidColor = Color.alpha(info.color) > 0;
-                } else {
-                    int[] colors = gd.getColors();
-                    if (colors != null && colors.length > 0) {
-                        info.color = colors[0];
-                        info.hasSolidColor = Color.alpha(info.color) > 0;
+                Field f = RoundRectShape.class.getDeclaredField("mOuterRadii");
+                f.setAccessible(true);
+                float[] r = (float[]) f.get(s);
+                if (r != null && r.length == 8) {
+                    float tl = r[0], tr = r[2], br = r[4], bl = r[6];
+                    if (tl > 0f || tr > 0f || bl > 0f || br > 0f) {
+                        info.radii = new float[]{tl, tr, bl, br};
                     }
                 }
             } catch (Throwable ignored) {}
-            if (!info.hasSolidColor) {
-                // Fallback for ROMs where getColor() is null on XML solid fills.
-                try {
-                    Field f = GradientDrawable.class.getDeclaredField("mFillPaint");
-                    f.setAccessible(true);
-                    Object paint = f.get(gd);
-                    if (paint != null) {
-                        Method m = paint.getClass().getMethod("getColor");
-                        int c = (Integer) m.invoke(paint);
+        }
+    }
+
+    private static void inspectGradientDrawable(GradientDrawable gd, BgInfo info) {
+        info.drawableName = "GradientDrawable";
+        try {
+            if (gd.getShape() == GradientDrawable.OVAL) {
+                info.isOval = true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            ColorStateList csl = gd.getColor();
+            if (csl != null) {
+                info.color = csl.getDefaultColor();
+                info.hasSolidColor = Color.alpha(info.color) > 0;
+            } else {
+                int[] colors = gd.getColors();
+                if (colors != null && colors.length > 0) {
+                    info.color = colors[0];
+                    info.hasSolidColor = Color.alpha(info.color) > 0;
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (!info.hasSolidColor) {
+            try {
+                Field f = GradientDrawable.class.getDeclaredField("mFillPaint");
+                f.setAccessible(true);
+                Object paint = f.get(gd);
+                if (paint != null) {
+                    Method m = paint.getClass().getMethod("getColor");
+                    int c = (Integer) m.invoke(paint);
+                    if (Color.alpha(c) > 0) {
+                        info.color = c;
+                        info.hasSolidColor = true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (!info.hasSolidColor) {
+            try {
+                Field gsField = GradientDrawable.class.getDeclaredField("mGradientState");
+                gsField.setAccessible(true);
+                Object gs = gsField.get(gd);
+                if (gs != null) {
+                    Field scField = gs.getClass().getDeclaredField("mSolidColors");
+                    scField.setAccessible(true);
+                    Object sc = scField.get(gs);
+                    if (sc instanceof ColorStateList) {
+                        int c = ((ColorStateList) sc).getDefaultColor();
                         if (Color.alpha(c) > 0) {
                             info.color = c;
                             info.hasSolidColor = true;
                         }
                     }
-                } catch (Throwable ignored) {}
-            }
-            try {
-                float[] r = gd.getCornerRadii();
-                if (r != null && r.length == 8) {
-                    float tl = r[0], tr = r[2], br = r[4], bl = r[6];
-                    if (tl > 0f || tr > 0f || bl > 0f || br > 0f) {
-                        // GradientDrawable is [TLx,TLy,TRx,TRy,BRx,BRy,BLx,BLy];
-                        // BackgroundBlurDrawable.setCornerRadius is (TL, TR, BL, BR).
-                        info.radii = new float[]{tl, tr, bl, br};
-                    }
-                } else {
-                    float cr = gd.getCornerRadius();
-                    if (cr > 0f) {
-                        info.hasUniformRadius = true;
-                        info.uniformRadius = cr;
-                    }
                 }
             } catch (Throwable ignored) {}
         }
+        try {
+            float[] r = gd.getCornerRadii();
+            if (r != null && r.length == 8) {
+                float tl = r[0], tr = r[2], br = r[4], bl = r[6];
+                if (tl > 0f || tr > 0f || bl > 0f || br > 0f) {
+                    info.radii = new float[]{tl, tr, bl, br};
+                }
+            } else {
+                float cr = gd.getCornerRadius();
+                if (cr > 0f) {
+                    info.hasUniformRadius = true;
+                    info.uniformRadius = cr;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void inspectMaterialShapeDrawable(Drawable d, BgInfo info) {
+        info.drawableName = "MaterialShapeDrawable";
+        try {
+            Method m = d.getClass().getMethod("getFillColor");
+            Object csl = m.invoke(d);
+            if (csl instanceof ColorStateList) {
+                int c = ((ColorStateList) csl).getDefaultColor();
+                if (Color.alpha(c) > 0) {
+                    info.color = c;
+                    info.hasSolidColor = true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Method m = d.getClass().getMethod("getResolvedTintColor");
+            if (!info.hasSolidColor) {
+                Object c = m.invoke(d);
+                if (c instanceof Integer && Color.alpha((Integer) c) > 0) {
+                    info.color = (Integer) c;
+                    info.hasSolidColor = true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            float tl = (Float) d.getClass().getMethod("getTopLeftCornerResolvedSize").invoke(d);
+            float tr = (Float) d.getClass().getMethod("getTopRightCornerResolvedSize").invoke(d);
+            float bl = (Float) d.getClass().getMethod("getBottomLeftCornerResolvedSize").invoke(d);
+            float br = (Float) d.getClass().getMethod("getBottomRightCornerResolvedSize").invoke(d);
+            if (tl > 0f || tr > 0f || bl > 0f || br > 0f) {
+                info.radii = new float[]{tl, tr, bl, br};
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void inspectRoundRectDrawable(Drawable d, BgInfo info) {
+        info.drawableName = "RoundRectDrawable";
+        try {
+            Method m = d.getClass().getMethod("getColor");
+            Object csl = m.invoke(d);
+            if (csl instanceof ColorStateList) {
+                int c = ((ColorStateList) csl).getDefaultColor();
+                if (Color.alpha(c) > 0) {
+                    info.color = c;
+                    info.hasSolidColor = true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Method m = d.getClass().getMethod("getRadius");
+            Object r = m.invoke(d);
+            if (r instanceof Float && (Float) r > 0f) {
+                info.hasUniformRadius = true;
+                info.uniformRadius = (Float) r;
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static boolean isDarkColor(int color) {
