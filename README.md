@@ -5,7 +5,7 @@ LSPosed module (`com.gooder.popupblur`) that applies `BackgroundBlurDrawable` be
 - `com.android.systemui` volume UI (both the collapsed vertical volume slider and the expanded volume panel + standalone floating action buttons)
 
 ## Installation
-1. Download the latest APK from [Releases](../../releases).
+1. Download [`PopupBlur-v4.apk`](https://github.com/Zeadzezoqww/PopupBlur/raw/v1.3/release/PopupBlur-v4.apk) (also listed under [Releases](../../releases/tag/v1.3)).
 2. If upgrading from v3 (`PopupBlur-v3-01yoba.apk`), uninstall v3 first because v4 is signed with a different key.
 3. Enable **Popup Blur** in LSPosed with scope:
    - `com.android.launcher3`
