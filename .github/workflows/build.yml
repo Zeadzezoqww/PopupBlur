@@ -16,8 +16,8 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: |
-            platforms;android-34
-            build-tools;35.0.0
+            "platforms;android-34"
+            "build-tools;35.0.0"
       - name: Link SDK to expected path
         run: sudo ln -sfn "$ANDROID_SDK_ROOT" /opt/android-sdk
       - name: Build
